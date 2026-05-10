@@ -19,17 +19,23 @@ npm install
 npm run build
 ```
 
-### What the build does
+### Build pipeline
 
-```
-  src/index.ts
-  src/x3dh.ts          esbuild          dist/crypto.js
-  src/ratchet.ts   ─────────────────▶   dist/crypto.js.map
-  src/primitives.ts    (bundle + ESM
-  src/types.ts          + sourcemap)
+```mermaid
+graph LR
+    TS["src/index.ts\nsrc/x3dh.ts\nsrc/ratchet.ts\nsrc/primitives.ts\nsrc/types.ts"]
+    ESBUILD["esbuild\n--bundle\n--format=esm\n--sourcemap"]
+    DIST["dist/crypto.js\n~11kb"]
+    MAP["dist/crypto.js.map\nsource map"]
+
+    TS --> ESBUILD
+    ESBUILD --> DIST
+    ESBUILD --> MAP
+
+    style DIST fill:#1a3a5c,color:#fff
 ```
 
-Outputs `dist/crypto.js` — a single bundled ESM file. Import it in trustgram-ui:
+Import in trustgram-ui:
 
 ```html
 <script type="module">
@@ -40,44 +46,47 @@ Outputs `dist/crypto.js` — a single bundled ESM file. Import it in trustgram-u
 Or via Cloudflare Pages with SRI verification:
 
 ```html
-<script type="module" src="https://trustgram-crypto.pages.dev/dist/crypto.js"
-        integrity="sha384-..."></script>
+<script type="module"
+    src="https://trustgram-crypto.pages.dev/dist/crypto.js"
+    integrity="sha384-...">
+</script>
 ```
+
+---
 
 ## Run Tests
 
 ```bash
-# First time only — install Chromium browser
+# First time only
 npx playwright install chromium --with-deps
 
-# Run tests
 npx playwright test
 ```
 
 ### Test architecture
 
-```
-  Node.js (Playwright)
-  ┌────────────────────────────────────────┐
-  │  crypto.test.ts                        │
-  │                                        │
-  │  page.evaluate(async () => {           │
-  │    // runs here ─────────────────────┐ │
-  │  })                                  │ │
-  └──────────────────────────────────────┼─┘
-                                         │
-                              ┌──────────▼──────────┐
-                              │  Chromium browser   │
-                              │                     │
-                              │  test.html          │
-                              │  └─ dist/crypto.js  │
-                              │     (Web Crypto API)│
-                              └─────────────────────┘
+```mermaid
+graph TB
+    subgraph Node["Node.js (Playwright)"]
+        TEST["crypto.test.ts\npage.evaluate(async () => {\n  // test logic here\n})"]
+    end
 
-  Why real browser: Web Crypto API is not available in Node.js
+    subgraph Browser["Chromium Browser"]
+        HTML["tests/test.html\nloads dist/crypto.js"]
+        CRYPTO["window.TrustGramCrypto\nWeb Crypto API available"]
+        HTML --> CRYPTO
+    end
+
+    TEST -->|"evaluate() — runs in browser"| CRYPTO
+    CRYPTO -->|"returns JSON result"| TEST
+
+    NOTE["Why real browser:\nWeb Crypto API is not available in Node.js"]
+
+    style Browser fill:#1a3a5c,color:#fff
+    style NOTE fill:#3a3a1a,color:#fff
 ```
 
-Expected output:
+### Expected output
 
 ```
 18 passed
@@ -92,6 +101,8 @@ Expected output:
 └────────────┴────────────┴─────────┴───────────┴────────┘
 ```
 
+---
+
 ## Quick Usage Example
 
 ```typescript
@@ -102,22 +113,21 @@ import {
     computeFingerprint
 } from "./dist/crypto.js"
 
-// 1. First launch — generate and store identity
+// 1. First launch — generate identity (store in IndexedDB)
 const aliceIdentity = await createIdentity()
 const bobIdentity   = await createIdentity()
 
 // 2. Bob publishes public keys to server
 const bobPublic = await getPublicBundle(bobIdentity)
 
-// 3. Alice fetches Bob's bundle and initiates session
+// 3. Alice initiates session
 const { state: aliceState, senderInfo } = await initiateSession(aliceIdentity, {
     identityKey:   bobPublic.identityKey,
     signedPreKey:  bobPublic.signedPreKey,
     oneTimePreKey: bobPublic.oneTimePreKeys[0]
 })
 
-// 4. Alice sends senderInfo to Bob via Telegram
-// 5. Bob accepts the session
+// 4. Bob accepts (after receiving senderInfo via Telegram)
 const bobState = await acceptSession(
     bobIdentity,
     senderInfo.oneTimePreKeyId,
@@ -125,33 +135,35 @@ const bobState = await acceptSession(
     senderInfo.ephemeralKey
 )
 
-// 6. Messaging
+// 5. Messaging
 const { message, state: aliceState2 } = await encryptMessage(aliceState, "hello bob")
 const { plaintext }                    = await decryptMessage(bobState, message)
-console.log(plaintext) // "hello bob"
+// plaintext === "hello bob"
 
-// 7. Safety numbers — compare out-of-band to detect MITM
+// 6. Safety numbers — compare out-of-band to detect MITM
 const fp = await computeFingerprint(aliceIdentity, bobPublic.identityKey)
-console.log(fp.display) // "3a4f 1c2b 9e87 ..."
+// fp.display === "3a4f 1c2b 9e87 ..."
 ```
 
-> **Important:** `RatchetState` is immutable. Always use the `state` returned from each call — never reuse an old state.
+> **Important:** `RatchetState` is immutable. Always use the `state` returned from each call.
+
+---
 
 ## CI Pipeline
 
-```
-  push to main
-       │
-       ▼
-  ┌─────────────────────────────────────────┐
-  │           GitHub Actions                │
-  │                                         │
-  │  1. checkout                            │
-  │  2. setup Node.js 24                    │
-  │  3. npm install                         │
-  │  4. npm run build  ──▶ dist/crypto.js   │
-  │  5. playwright install chromium         │
-  │  6. playwright test  ──▶ 18 tests       │
-  │  7. upload coverage/ artifact           │
-  └─────────────────────────────────────────┘
+```mermaid
+graph TD
+    PUSH["push to main"]
+    CHECKOUT["actions/checkout"]
+    NODE["actions/setup-node\nNode.js 24"]
+    INSTALL["npm install"]
+    BUILD["npm run build\n→ dist/crypto.js"]
+    PW["playwright install chromium"]
+    TEST["playwright test\n18 tests"]
+    UPLOAD["upload-artifact\ncoverage/\n(always, even on failure)"]
+
+    PUSH --> CHECKOUT --> NODE --> INSTALL --> BUILD --> PW --> TEST --> UPLOAD
+
+    style TEST fill:#1a3a5c,color:#fff
+    style UPLOAD fill:#2d4a2d,color:#fff
 ```

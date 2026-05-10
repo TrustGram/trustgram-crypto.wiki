@@ -8,23 +8,30 @@ All encryption happens **exclusively in the user's browser** using the Web Crypt
 
 ## How It Fits in TrustGram
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                        User Device                          │
-│                                                             │
-│   ┌──────────────┐   imports   ┌──────────────────────┐    │
-│   │ trustgram-ui │ ──────────▶ │ trustgram-crypto.js  │    │
-│   │  (MiniApp)   │             │  (this repo, built)  │    │
-│   └──────┬───────┘             └──────────┬───────────┘    │
-│          │                                │                 │
-│          │                        Web Crypto API            │
-└──────────┼────────────────────────────────┼─────────────────┘
-           │ ciphertext only                │ keys never leave
-           ▼
-   ┌───────────────┐       ┌───────────────┐
-   │ trustgram-bot │ ────▶ │   Telegram    │
-   │  (blind relay)│       │  (transport)  │
-   └───────────────┘       └───────────────┘
+```mermaid
+graph TB
+    subgraph Device["User Device (Browser)"]
+        UI["trustgram-ui\nTelegram MiniApp"]
+        CRYPTO["trustgram-crypto.js\nthis repo"]
+        WEBCRYPTO["Web Crypto API\nbrowser built-in"]
+        UI -->|imports| CRYPTO
+        CRYPTO -->|uses| WEBCRYPTO
+    end
+
+    subgraph Server["trustgram-bot (Render)"]
+        BOT["FastAPI + aiogram\nblind relay"]
+    end
+
+    subgraph Transport["Telegram"]
+        TG["Telegram servers\nuntrusted transport"]
+    end
+
+    Device -->|ciphertext only| Server
+    Server -->|ciphertext only| Transport
+
+    style Device fill:#1a3a5c,color:#fff
+    style Server fill:#2d4a2d,color:#fff
+    style Transport fill:#4a2d2d,color:#fff
 ```
 
 ---
@@ -43,45 +50,29 @@ All encryption happens **exclusively in the user's browser** using the Web Crypt
 
 ## Module Dependency Graph
 
-```
-         trustgram-ui
-               │
-               │ imports
-               ▼
-          index.ts  ◀── Public API (only entry point)
-          /       \
-    x3dh.ts    ratchet.ts
-          \       /
-        primitives.ts
-               │
-        Web Crypto API
-        (browser built-in)
+```mermaid
+graph TD
+    UI["trustgram-ui"]
+    INDEX["index.ts\nPublic API"]
+    X3DH["x3dh.ts\nSession establishment"]
+    RATCHET["ratchet.ts\nPer-message encryption"]
+    PRIM["primitives.ts\nWeb Crypto wrappers"]
+    TYPES["types.ts\nTypeScript interfaces"]
+    WEBCRYPTO["Web Crypto API"]
 
-    types.ts ──▶ imported by all modules
-```
+    UI -->|only entry point| INDEX
+    INDEX --> X3DH
+    INDEX --> RATCHET
+    X3DH --> PRIM
+    RATCHET --> PRIM
+    PRIM --> WEBCRYPTO
+    TYPES -.->|imported by all| INDEX
+    TYPES -.-> X3DH
+    TYPES -.-> RATCHET
+    TYPES -.-> PRIM
 
----
-
-## Repository Map
-
-```
-src/
-  types.ts       — TypeScript interfaces
-  primitives.ts  — Web Crypto API wrappers (ECDH, HKDF, AES-GCM, SHA-256)
-  x3dh.ts        — X3DH session establishment
-  ratchet.ts     — Double Ratchet per-message encryption
-  index.ts       — Public API (only file trustgram-ui imports)
-
-tests/
-  crypto.test.ts — 18 Playwright tests, 100% coverage
-  test.html      — browser test harness
-
-docs/
-  TECHNICAL.md   — full technical reference
-
-dist/            — built output (gitignored)
-  crypto.js      — bundled ESM module
-  crypto.js.map  — source map
+    style WEBCRYPTO fill:#1a3a5c,color:#fff
+    style TYPES fill:#3a3a1a,color:#fff
 ```
 
 ---

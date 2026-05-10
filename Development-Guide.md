@@ -15,16 +15,30 @@ src/
 
 ### Dependency rule
 
+```mermaid
+graph TD
+    INDEX["index.ts\nPublic API"]
+    X3DH["x3dh.ts"]
+    RATCHET["ratchet.ts"]
+    PRIM["primitives.ts"]
+    TYPES["types.ts\n(no runtime exports)"]
+    WC["Web Crypto API"]
+
+    INDEX --> X3DH
+    INDEX --> RATCHET
+    X3DH --> PRIM
+    RATCHET --> PRIM
+    PRIM --> WC
+    TYPES -.->|imported everywhere| INDEX
+    TYPES -.-> X3DH
+    TYPES -.-> RATCHET
+    TYPES -.-> PRIM
+
+    style WC fill:#1a3a5c,color:#fff
+    style TYPES fill:#3a3a1a,color:#fff
 ```
-  index.ts
-  ├── x3dh.ts ──────────┐
-  │                     ▼
-  └── ratchet.ts ──▶ primitives.ts ──▶ Web Crypto API
-  
-  types.ts ──▶ imported by all, exports nothing runtime
-  
-  No circular imports. primitives.ts has no knowledge of X3DH or Ratchet.
-```
+
+No circular imports. `primitives.ts` has no knowledge of X3DH or Ratchet.
 
 ---
 
@@ -39,22 +53,21 @@ src/
 
 ## Adding a Test
 
-Tests live in `tests/crypto.test.ts`. All test logic runs inside `page.evaluate()` — the callback executes in the Chromium browser context where `window.TrustGramCrypto` is available.
+Tests live in `tests/crypto.test.ts`. All test logic runs inside `page.evaluate()` — executes in Chromium where `window.TrustGramCrypto` is available.
 
 ```typescript
 test("my new test", async ({ page }) => {
     const result = await page.evaluate(async () => {
-        // window.TrustGramCrypto is available here (loaded via test.html)
         const identity = await TrustGramCrypto.createIdentity()
-        return !!identity  // must return JSON-serializable value
+        return !!identity  // must be JSON-serializable
     })
     expect(result).toBe(true)
 })
 ```
 
-> **Important:** Return only JSON-serializable values from `page.evaluate` — `CryptoKey` objects cannot cross the Node.js ↔ browser boundary.
+> `CryptoKey` objects cannot cross the Node.js ↔ browser boundary — return only plain values.
 
-After adding a test, rebuild and run:
+After adding a test:
 
 ```bash
 npm run build
@@ -65,25 +78,28 @@ npx playwright test
 
 ## Coverage Pipeline
 
+```mermaid
+graph LR
+    subgraph Browser["Chromium"]
+        V8["V8 coverage\ntracks executed bytes"]
+    end
+
+    subgraph Node["Node.js"]
+        START["beforeEach:\nstartJSCoverage()"]
+        STOP["afterEach:\nstopJSCoverage()"]
+        MCR["MCR.addCoverageReport()"]
+        REPORT["coverage/index.html\nsource-mapped to src/"]
+    end
+
+    START -->|"collect during test"| V8
+    V8 -->|"raw V8 data"| STOP
+    STOP --> MCR
+    MCR --> REPORT
+
+    style REPORT fill:#2d4a2d,color:#fff
 ```
-  Chromium browser                   Node.js (Playwright)
-  ┌────────────────────┐             ┌──────────────────────────┐
-  │                    │             │                          │
-  │  V8 coverage       │             │  beforeEach:             │
-  │  (tracks which     │◀── start ───│  page.coverage           │
-  │   bytes executed)  │             │    .startJSCoverage()    │
-  │                    │             │                          │
-  │  [test runs]       │             │  afterEach:              │
-  │                    │──── stop ──▶│  page.coverage           │
-  │                    │             │    .stopJSCoverage()     │
-  └────────────────────┘             │       │                  │
-                                     │  MCR.addCoverageReport() │
-                                     └───────┼──────────────────┘
-                                             │
-                                             ▼
-                                     coverage/index.html
-                                     (source-mapped back to src/)
-```
+
+The `entryFilter` in `playwright.config.ts` limits coverage to `dist/crypto.js`. Source maps map it back to `src/`.
 
 View HTML report:
 
@@ -95,74 +111,58 @@ npx monocart show-report coverage/index.html
 
 ## Changing the Wire Format
 
-If you change `EncryptedMessage` or the protocol in a breaking way:
+If you change `EncryptedMessage` or the protocol in a breaking way, bump all HKDF `info` labels:
 
-```
-  current:  "TrustGram_X3DH_v1"
-            "TrustGram_Ratchet_v1"
-            "TrustGram_MessageKey_v1"
-            "TrustGram_ChainKey_v1"
+```mermaid
+graph LR
+    OLD["v1 labels\nTrustGram_X3DH_v1\nTrustGram_Ratchet_v1\nTrustGram_MessageKey_v1\nTrustGram_ChainKey_v1"]
+    NEW["v2 labels\nTrustGram_X3DH_v2\nTrustGram_Ratchet_v2\nTrustGram_MessageKey_v2\nTrustGram_ChainKey_v2"]
+    RESULT["v1 client ≠ v2 client\nexplicit failure\nnot silent corruption"]
 
-  bump to:  "TrustGram_X3DH_v2"
-            "TrustGram_Ratchet_v2"
-            ...
+    OLD -->|"bump version"| NEW
+    NEW --> RESULT
 
-  Result:
-  old client ──▶ produces v1 keys
-  new client ──▶ produces v2 keys
-  v1 session ≠ v2 session  →  explicit failure, not silent corruption
+    style RESULT fill:#3a3a1a,color:#fff
 ```
 
 ---
 
 ## Build Pipeline
 
-```
-  src/*.ts
-     │
-     │  esbuild
-     │  --bundle
-     │  --format=esm
-     │  --sourcemap
-     ▼
-  dist/crypto.js       ← single file, ~11kb
-  dist/crypto.js.map   ← source map for coverage + debugging
+```mermaid
+graph LR
+    SRC["src/*.ts"]
+    ESBUILD["esbuild\n--bundle --format=esm\n--sourcemap"]
+    DIST["dist/crypto.js\n~11kb single file"]
+    MAP["dist/crypto.js.map"]
+
+    SRC --> ESBUILD --> DIST
+    ESBUILD --> MAP
 ```
 
 Single-file output is required:
 - Chromium blocks ES module `import` over `file://` protocol
-- Coverage `entryFilter` targets exactly one URL (`dist/crypto.js`)
-- Simpler to deploy and verify via SRI
-
----
-
-## CI
-
-```
-  .github/workflows/test.yml
-
-  trigger: push or PR to main
-       │
-       ▼
-  ubuntu-latest
-  ├── actions/checkout
-  ├── actions/setup-node  (Node 24)
-  ├── npm install
-  ├── npm run build  ────────────────────▶ dist/crypto.js
-  ├── npx playwright install chromium
-  ├── npx playwright test  ──────────────▶ 18 tests, coverage report
-  └── upload-artifact
-          path: coverage/
-          if:   always  (even on test failure)
-```
+- Coverage `entryFilter` targets exactly one URL
+- Simpler SRI verification
 
 ---
 
 ## Planned Features
 
-| Feature | Description |
-|---|---|
-| IndexedDB persistence | Store `IdentityKeyBundle` across page reloads |
-| OPK replenishment | Detect low OPK count, upload fresh batch to server |
-| SPK rotation | Rotate signed pre-key periodically, sign with IK |
-| Group messaging | Sender Keys protocol for multi-party chats |
+```mermaid
+graph TD
+    NOW["Current MVP"]
+    IDB["IndexedDB persistence\nstore IdentityKeyBundle\nacross page reloads"]
+    OPK["OPK replenishment\ndetect low count\nupload fresh batch"]
+    SPK["SPK rotation\nrotate periodically\nsign with IK"]
+    GROUP["Group messaging\nSender Keys protocol\nmulti-party chats"]
+
+    NOW --> IDB
+    NOW --> OPK
+    IDB --> SPK
+    OPK --> SPK
+    SPK --> GROUP
+
+    style NOW fill:#1a3a5c,color:#fff
+    style GROUP fill:#2d4a2d,color:#fff
+```

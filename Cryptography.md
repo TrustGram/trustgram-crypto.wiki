@@ -2,6 +2,8 @@
 
 TrustGram uses the **Signal Protocol** — the same cryptography used by Signal, WhatsApp, and Wire.
 
+All cryptographic operations happen exclusively in the user's browser via the Web Crypto API. The server is a blind relay that never sees plaintext or private keys.
+
 ---
 
 ## Algorithm Summary
@@ -15,30 +17,26 @@ TrustGram uses the **Signal Protocol** — the same cryptography used by Signal,
 | Per-message keys | Double Ratchet | Signal Protocol |
 | Safety numbers | SHA-256 | FIPS 180-4 |
 
-All operations use the browser's built-in **Web Crypto API** — no third-party crypto libraries.
-
 ---
 
 ## Key Types
 
-Each user holds four types of keys:
+```mermaid
+graph LR
+    subgraph Bob_Keys["Bob's Key Bundle"]
+        IK["Identity Key (IK)\nPermanent\nlong-term identity"]
+        SPK["Signed Pre-Key (SPK)\nRotated periodically\nmedium-term"]
+        OPK["One-Time Pre-Keys (OPK)\n10 keys pre-generated\nconsumed once per session"]
+    end
 
-| Key | Name | Lifetime | Purpose |
-|---|---|---|---|
-| IK | Identity Key | Permanent | Long-term identity |
-| SPK | Signed Pre-Key | Rotated periodically | Medium-term session key |
-| OPK | One-Time Pre-Key | Consumed once | Per-session forward secrecy |
-| EK | Ephemeral Key | Per session (Alice only) | Fresh entropy per session |
+    subgraph Alice_Keys["Alice's Session Keys"]
+        EK["Ephemeral Key (EK)\nFresh per session\nAlice only"]
+    end
 
-```
-Bob's key bundle (published to server):
-
-  IK_B  ──────────────────────────────  permanent
-  SPK_B ──────────────────────────────  rotated periodically
-  OPK_B[0]  ──┐
-  OPK_B[1]    ├── consumed one per session, server removes after delivery
-  OPK_B[2]    │
-  ...      ───┘  (10 keys pre-generated)
+    IK -->|"signs (proves ownership)"| SPK
+    style IK fill:#1a3a5c,color:#fff
+    style EK fill:#2d4a2d,color:#fff
+    style OPK fill:#4a2d1a,color:#fff
 ```
 
 ---
@@ -47,193 +45,214 @@ Bob's key bundle (published to server):
 
 X3DH allows Alice to start an encrypted session with Bob **without Bob being online**.
 
-### Full protocol flow
+```mermaid
+sequenceDiagram
+    participant Bob as Bob (browser)
+    participant Server as trustgram-bot
+    participant Alice as Alice (browser)
 
-```
-  BOB (offline)                SERVER               ALICE (online)
-      │                           │                      │
-      │── publish keys ──────────▶│                      │
-      │   IK_B.pub                │                      │
-      │   SPK_B.pub               │                      │
-      │   OPK_B[0..9].pub         │                      │
-      │                           │                      │
-      │                           │◀─ fetch Bob's keys ──│
-      │                           │                      │ generate EK_A
-      │                           │── return bundle ────▶│
-      │                           │   IK_B, SPK_B,       │ DH1 = ECDH(IK_A,  SPK_B)
-      │                           │   OPK_B[0]           │ DH2 = ECDH(EK_A,  IK_B)
-      │                           │   (server removes     │ DH3 = ECDH(EK_A,  SPK_B)
-      │                           │    OPK_B[0])         │ DH4 = ECDH(EK_A,  OPK_B)
-      │                           │                      │
-      │                           │                      │ masterSecret = HKDF(DH1||DH2||DH3||DH4)
-      │                           │                      │
-      │◀─ receive senderInfo ─────────────────────────────│
-      │   IK_A.pub                                        │
-      │   EK_A.pub                                        │
-      │   OPK_B[0].pub  (which OPK was used)              │
-      │                                                   │
-      │ DH1 = ECDH(SPK_B,  IK_A)                         │
-      │ DH2 = ECDH(IK_B,   EK_A)                         │
-      │ DH3 = ECDH(SPK_B,  EK_A)                         │
-      │ DH4 = ECDH(OPK_B,  EK_A)                         │
-      │                                                   │
-      │ masterSecret = HKDF(DH1||DH2||DH3||DH4) ◀── same result
+    Note over Bob: On first launch
+    Bob->>Server: register keys (IK_B, SPK_B, OPK_B[0..9])
+    Server->>Server: store in database
+
+    Note over Alice: Starting a session
+    Alice->>Server: GET /keys/{bob_id}
+    Server-->>Alice: bundle (IK_B, SPK_B, OPK_B[0])
+    Server->>Server: delete OPK_B[0] (consumed)
+
+    Alice->>Alice: generate EK_A
+    Note right of Alice: DH1 = ECDH(IK_A,  SPK_B)<br/>DH2 = ECDH(EK_A,  IK_B)<br/>DH3 = ECDH(EK_A,  SPK_B)<br/>DH4 = ECDH(EK_A,  OPK_B)<br/>masterSecret = HKDF(DH1‖DH2‖DH3‖DH4)
+
+    Alice->>Server: send message (ciphertext + senderInfo)
+
+    Note over Bob: When Bob comes online
+    Bob->>Server: GET /inbox
+    Server-->>Bob: ciphertext + senderInfo (IK_A, EK_A, OPK_B_id)
+    Note right of Bob: DH1 = ECDH(SPK_B,  IK_A)<br/>DH2 = ECDH(IK_B,   EK_A)<br/>DH3 = ECDH(SPK_B,  EK_A)<br/>DH4 = ECDH(OPK_B,  EK_A)<br/>masterSecret = HKDF(DH1‖DH2‖DH3‖DH4) ✓ same
+    Bob->>Bob: decrypt message
 ```
 
-ECDH is commutative: `ECDH(a, B) = ECDH(b, A)` — both sides arrive at the same bytes without transmitting private keys.
+### What each ECDH operation provides
 
-### What each ECDH operation protects
+```mermaid
+graph TD
+    DH1["DH1 = ECDH(IK_A, SPK_B)"]
+    DH2["DH2 = ECDH(EK_A, IK_B)"]
+    DH3["DH3 = ECDH(EK_A, SPK_B)"]
+    DH4["DH4 = ECDH(EK_A, OPK_B)"]
+    HKDF["HKDF(DH1 ‖ DH2 ‖ DH3 ‖ DH4)"]
+    MS["masterSecret"]
 
-```
-  DH1 = ECDH(IK_A, SPK_B)  ──── Bob verifies Alice's long-term identity
-  DH2 = ECDH(EK_A, IK_B)   ──── Alice verifies Bob's long-term identity
-  DH3 = ECDH(EK_A, SPK_B)  ──── binds session to Bob's current SPK
-  DH4 = ECDH(EK_A, OPK_B)  ──── forward secrecy (OPK destroyed after use)
-                                  even if IK+SPK leak → this session is safe
+    DH1 -->|"Bob verifies Alice's identity"| HKDF
+    DH2 -->|"Alice verifies Bob's identity"| HKDF
+    DH3 -->|"Binds session to Bob's SPK"| HKDF
+    DH4 -->|"Forward secrecy — OPK destroyed after use"| HKDF
+    HKDF --> MS
+
+    style MS fill:#1a3a5c,color:#fff
+    style DH4 fill:#4a2d1a,color:#fff
 ```
 
 ---
 
 ## Double Ratchet — Per-Message Encryption
 
-After X3DH both sides have a `masterSecret`. The Double Ratchet derives a unique key for **every single message**.
+After X3DH both sides have a `masterSecret`. The Double Ratchet derives a unique key for every single message.
 
 ### Two ratchets running simultaneously
 
-```
-  SYMMETRIC RATCHET (every message)        DH RATCHET (every reply)
-  ─────────────────────────────────        ────────────────────────
-  chainKey₀                                rootKey
-      │                                        │
-      ├──HKDF──▶ messageKey₀ (encrypt, delete) │
-      │                                     ECDH(new DH pair)
-      └──HKDF──▶ chainKey₁                      │
-                    │                       new rootKey
-                    ├──▶ messageKey₁             │
-                    └──▶ chainKey₂          new chainKey
-                            │
-                           ...
+```mermaid
+graph LR
+    subgraph Symmetric["Symmetric Ratchet (every message)"]
+        CK0["chainKey₀"]
+        MK0["messageKey₀\nencrypt → delete"]
+        CK1["chainKey₁"]
+        MK1["messageKey₁\nencrypt → delete"]
+        CK2["chainKey₂"]
 
-  Forward secrecy:                         Break-in recovery:
-  can't go backwards                       fresh entropy per reply
+        CK0 -->|HKDF| MK0
+        CK0 -->|HKDF| CK1
+        CK1 -->|HKDF| MK1
+        CK1 -->|HKDF| CK2
+    end
+
+    subgraph DH["DH Ratchet (every reply)"]
+        RK0["rootKey"]
+        ECDH["ECDH(new DH pair)"]
+        RK1["new rootKey"]
+        NCK["new chainKey\n(fresh entropy)"]
+
+        RK0 --> ECDH
+        ECDH --> RK1
+        ECDH --> NCK
+    end
+
+    style MK0 fill:#4a2d1a,color:#fff
+    style MK1 fill:#4a2d1a,color:#fff
+    style NCK fill:#2d4a2d,color:#fff
 ```
 
 ### Conversation flow
 
-```
-  Alice                                    Bob
-    │                                        │
-    │──── msg1 (DH_A, n=0) ────────────────▶│  Bob: DH ratchet step
-    │──── msg2 (DH_A, n=1) ────────────────▶│  Bob: symmetric chain
-    │──── msg3 (DH_A, n=2) ────────────────▶│  Bob: symmetric chain
-    │                                        │
-    │◀─── msg4 (DH_B, n=0) ─────────────────│  Alice: DH ratchet step
-    │                                        │
-    │──── msg5 (DH_C, n=0) ────────────────▶│  Bob: DH ratchet step
-    │                                        │
+```mermaid
+sequenceDiagram
+    participant Alice
+    participant Bob
 
-  Each reply = new DH key pair = fresh chain keys injected
-```
+    Note over Alice,Bob: Session initialized (X3DH complete)
 
-### Initialization asymmetry
+    Alice->>Bob: msg1 (DH_A, n=0) — symmetric ratchet
+    Alice->>Bob: msg2 (DH_A, n=1) — symmetric ratchet
+    Alice->>Bob: msg3 (DH_A, n=2) — symmetric ratchet
 
-```
-                Alice                           Bob
-  dhSendKey   fresh random key pair            his SPK
-  dhRecvKey   Bob's SPK.pub                   null
-  sendChain   derived immediately             null (set on first decrypt)
-  recvChain   null                            null
+    Note over Bob: Sees new DH key → DH ratchet step
+    Bob->>Alice: msg4 (DH_B, n=0) — new DH key, new chains
 
-  Why Bob uses SPK:
-  Alice computed ECDH(aliceDH, bobSPK)
-  Bob must mirror: ECDH(bobSPK, aliceDH)
-  → Bob's initial dhSendKey must be SPK
+    Note over Alice: Sees new DH key → DH ratchet step
+    Alice->>Bob: msg5 (DH_C, n=0) — new DH key, new chains
+
+    Note over Alice,Bob: Each reply = fresh entropy injected into chain keys
 ```
 
 ### Message wire format
 
-```
-  ┌─────────────────────────────────────────┐
-  │           EncryptedMessage              │
-  ├─────────────┬───────────────────────────┤
-  │ dhPub       │ sender's DH public key    │  ← base64, triggers DH ratchet on change
-  │ n           │ message index in chain    │  ← for out-of-order detection
-  │ pn          │ previous chain length     │  ← needed to skip keys on DH step
-  │ iv          │ AES-GCM nonce (96 bits)   │  ← random, unique per message
-  │ ciphertext  │ AES-256-GCM output        │  ← includes authentication tag
-  └─────────────┴───────────────────────────┘
+```mermaid
+graph LR
+    subgraph MSG["EncryptedMessage"]
+        DHPUB["dhPub\nsender DH public key"]
+        N["n\nmessage index in chain"]
+        PN["pn\nprevious chain length"]
+        IV["iv\nAES-GCM nonce 96-bit"]
+        CT["ciphertext\nAES-256-GCM + auth tag"]
+    end
+
+    DHPUB -->|"changed? → DH ratchet step"| NOTE1[" "]
+    N -->|"gap? → store skipped keys"| NOTE2[" "]
+    PN -->|"needed on DH step to skip keys"| NOTE3[" "]
 ```
 
 ### Out-of-order delivery
 
-```
-  Sent order:    msg0  msg1  msg2  msg3
-  Arrived order: msg0  msg2  msg1  msg3
-                       ↑
-                       Bob receives msg2 first (n=2, expected n=1)
+```mermaid
+flowchart TD
+    RECV["Receive message (dhPub, n)"]
+    CHECK_SKIP{"Key in\nskippedKeys?"}
+    USE_SKIP["Decrypt with stored key\nremove from skippedKeys"]
+    CHECK_DH{"New DH key?"}
+    SKIP_PN["skipMessageKeys(pn)\nstore keys for previous chain"]
+    DH_STEP["dhRatchetStep\nnew recv + send chains"]
+    SKIP_N["skipMessageKeys(n)\nstore keys up to n"]
+    DECRYPT["advanceChain → messageKey\naesDecrypt"]
 
-  1. skipMessageKeys: derive & store keys for n=0, n=1
-  2. decrypt msg2 normally
-  3. msg1 arrives later → look up stored key → decrypt
-
-  skippedKeys = [{ dhKey, n: 1, messageKey }, ...]
-  MAX_SKIP = 100  (protection against DoS)
+    RECV --> CHECK_SKIP
+    CHECK_SKIP -->|yes| USE_SKIP
+    CHECK_SKIP -->|no| CHECK_DH
+    CHECK_DH -->|yes| SKIP_PN
+    SKIP_PN --> DH_STEP
+    DH_STEP --> SKIP_N
+    CHECK_DH -->|no| SKIP_N
+    SKIP_N --> DECRYPT
 ```
 
 ---
 
 ## HKDF — Key Derivation
 
-```
-  Input key material (ECDH output or chainKey)
-           │
-           ▼
-  ┌────────────────────┐
-  │   HKDF-SHA-256     │
-  │                    │
-  │  salt:  0x00...00  │  ← zeros (input is already high-entropy ECDH output)
-  │  info:  context    │  ← namespaces the output
-  └────────────────────┘
-           │
-           ▼
-  derived key bytes
+```mermaid
+graph TD
+    INPUT["Input key material\n(ECDH output or chainKey)"]
+    HKDF["HKDF-SHA-256\n\nsalt: 0x00...00\ninfo: context label"]
 
-  Context labels used:
-  "TrustGram_X3DH_v1"        → master secret
-  "TrustGram_Ratchet_v1"     → root key + chain key (64 bytes, split in half)
-  "TrustGram_MessageKey_v1"  → AES encryption key
-  "TrustGram_ChainKey_v1"    → next chain key
+    INPUT --> HKDF
+
+    HKDF -->|"info: TrustGram_X3DH_v1"| MS["masterSecret"]
+    HKDF -->|"info: TrustGram_Ratchet_v1 (64 bytes)"| SPLIT["split in half"]
+    SPLIT --> RK["rootKey (32 bytes)"]
+    SPLIT --> CK["chainKey (32 bytes)"]
+    HKDF -->|"info: TrustGram_MessageKey_v1"| MK["messageKey → AES"]
+    HKDF -->|"info: TrustGram_ChainKey_v1"| NCK["nextChainKey"]
+
+    style MS fill:#1a3a5c,color:#fff
+    style MK fill:#4a2d1a,color:#fff
 ```
 
-Same input + different `info` → **completely different output**. Knowing the message key tells you nothing about the chain key.
-
-The `_v1` suffix enables protocol versioning — bumping to `_v2` makes old and new clients cryptographically incompatible, preventing silent failures.
+Same input + different `info` → **completely different, independent output**. The `_v1` suffix enables protocol versioning — bumping to `_v2` makes old and new clients cryptographically incompatible.
 
 ---
 
 ## Safety Numbers
 
-```
-  Alice computes:                    Bob computes:
-  ───────────────                    ────────────
-  myArr   = IK_A.pub (65 bytes)      myArr   = IK_B.pub
-  theirArr = IK_B.pub                theirArr = IK_A.pub
+```mermaid
+flowchart TD
+    subgraph Alice
+        A_MY["IK_A.pub (65 bytes)"]
+        A_THEIR["IK_B.pub (65 bytes)"]
+    end
 
-       lexicographic sort (same result regardless of who goes first)
-                        │
-                        ▼
-          combined = smaller_key || larger_key
+    subgraph Bob
+        B_MY["IK_B.pub (65 bytes)"]
+        B_THEIR["IK_A.pub (65 bytes)"]
+    end
 
-                        │
-                        ▼
-               SHA-256(combined)
+    SORT["lexicographic sort\n(same result for both parties)"]
+    COMBINE["combined = smaller ‖ larger"]
+    HASH["SHA-256(combined)"]
+    DISPLAY["display: '3a4f 1c2b 9e87 ...'"]
+    COMPARE["compare out-of-band\n(voice call, in person)"]
+    OK["✅ Match → no MITM"]
+    FAIL["❌ Mismatch → MITM detected"]
 
-                        │
-                        ▼
-          "3a4f 1c2b 9e87 f301 ..."   ← both get identical display
-                        │
-                  compare out-of-band
-                  (voice call, in person)
-                        │
-              no match → MITM detected
+    A_MY --> SORT
+    A_THEIR --> SORT
+    B_MY --> SORT
+    B_THEIR --> SORT
+    SORT --> COMBINE
+    COMBINE --> HASH
+    HASH --> DISPLAY
+    DISPLAY --> COMPARE
+    COMPARE --> OK
+    COMPARE --> FAIL
+
+    style OK fill:#2d4a2d,color:#fff
+    style FAIL fill:#4a2d1a,color:#fff
 ```
