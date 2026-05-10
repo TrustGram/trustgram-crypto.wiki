@@ -6,6 +6,29 @@ All encryption happens **exclusively in the user's browser** using the Web Crypt
 
 ---
 
+## How It Fits in TrustGram
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                        User Device                          │
+│                                                             │
+│   ┌──────────────┐   imports   ┌──────────────────────┐    │
+│   │ trustgram-ui │ ──────────▶ │ trustgram-crypto.js  │    │
+│   │  (MiniApp)   │             │  (this repo, built)  │    │
+│   └──────┬───────┘             └──────────┬───────────┘    │
+│          │                                │                 │
+│          │                        Web Crypto API            │
+└──────────┼────────────────────────────────┼─────────────────┘
+           │ ciphertext only                │ keys never leave
+           ▼
+   ┌───────────────┐       ┌───────────────┐
+   │ trustgram-bot │ ────▶ │   Telegram    │
+   │  (blind relay)│       │  (transport)  │
+   └───────────────┘       └───────────────┘
+```
+
+---
+
 ## Quick Links
 
 | Page | Description |
@@ -18,12 +41,33 @@ All encryption happens **exclusively in the user's browser** using the Web Crypt
 
 ---
 
+## Module Dependency Graph
+
+```
+         trustgram-ui
+               │
+               │ imports
+               ▼
+          index.ts  ◀── Public API (only entry point)
+          /       \
+    x3dh.ts    ratchet.ts
+          \       /
+        primitives.ts
+               │
+        Web Crypto API
+        (browser built-in)
+
+    types.ts ──▶ imported by all modules
+```
+
+---
+
 ## Repository Map
 
 ```
 src/
   types.ts       — TypeScript interfaces
-  primitives.ts  — Web Crypto API wrappers
+  primitives.ts  — Web Crypto API wrappers (ECDH, HKDF, AES-GCM, SHA-256)
   x3dh.ts        — X3DH session establishment
   ratchet.ts     — Double Ratchet per-message encryption
   index.ts       — Public API (only file trustgram-ui imports)

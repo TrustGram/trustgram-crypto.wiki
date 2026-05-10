@@ -13,7 +13,18 @@ src/
   index.ts       — public API, only file trustgram-ui imports
 ```
 
-**Dependency rule:** `index.ts` → `x3dh.ts` + `ratchet.ts` → `primitives.ts` → Web Crypto API. No circular imports. `types.ts` is imported everywhere, exports nothing runtime.
+### Dependency rule
+
+```
+  index.ts
+  ├── x3dh.ts ──────────┐
+  │                     ▼
+  └── ratchet.ts ──▶ primitives.ts ──▶ Web Crypto API
+  
+  types.ts ──▶ imported by all, exports nothing runtime
+  
+  No circular imports. primitives.ts has no knowledge of X3DH or Ratchet.
+```
 
 ---
 
@@ -28,20 +39,20 @@ src/
 
 ## Adding a Test
 
-Tests live in `tests/crypto.test.ts`. All test logic runs inside `page.evaluate()` — the callback executes in the browser context where `window.TrustGramCrypto` is available.
+Tests live in `tests/crypto.test.ts`. All test logic runs inside `page.evaluate()` — the callback executes in the Chromium browser context where `window.TrustGramCrypto` is available.
 
 ```typescript
 test("my new test", async ({ page }) => {
     const result = await page.evaluate(async () => {
-        // window.TrustGramCrypto is available here
+        // window.TrustGramCrypto is available here (loaded via test.html)
         const identity = await TrustGramCrypto.createIdentity()
-        return !!identity
+        return !!identity  // must return JSON-serializable value
     })
     expect(result).toBe(true)
 })
 ```
 
-**Important:** Return only JSON-serializable values from `page.evaluate` — `CryptoKey` objects cannot be transferred back to Node.js.
+> **Important:** Return only JSON-serializable values from `page.evaluate` — `CryptoKey` objects cannot cross the Node.js ↔ browser boundary.
 
 After adding a test, rebuild and run:
 
@@ -52,28 +63,29 @@ npx playwright test
 
 ---
 
-## Coverage
+## Coverage Pipeline
 
-Coverage is collected via V8 in a real Chromium browser and reported by monocart-reporter.
-
-Each test automatically starts/stops coverage via `beforeEach` / `afterEach` hooks:
-
-```typescript
-test.beforeEach(async ({ page }) => {
-    await page.coverage.startJSCoverage()
-    await page.goto("http://localhost:3000/tests/test.html")
-    await page.waitForFunction(() => (window as any).__cryptoReady === true)
-})
-
-test.afterEach(async ({ page }, testInfo) => {
-    const coverage = await page.coverage.stopJSCoverage()
-    await MCR.addCoverageReport(coverage, testInfo)
-})
+```
+  Chromium browser                   Node.js (Playwright)
+  ┌────────────────────┐             ┌──────────────────────────┐
+  │                    │             │                          │
+  │  V8 coverage       │             │  beforeEach:             │
+  │  (tracks which     │◀── start ───│  page.coverage           │
+  │   bytes executed)  │             │    .startJSCoverage()    │
+  │                    │             │                          │
+  │  [test runs]       │             │  afterEach:              │
+  │                    │──── stop ──▶│  page.coverage           │
+  │                    │             │    .stopJSCoverage()     │
+  └────────────────────┘             │       │                  │
+                                     │  MCR.addCoverageReport() │
+                                     └───────┼──────────────────┘
+                                             │
+                                             ▼
+                                     coverage/index.html
+                                     (source-mapped back to src/)
 ```
 
-The `entryFilter` in `playwright.config.ts` limits coverage to `dist/crypto.js`. The source map maps it back to `src/`.
-
-View the HTML report after a test run:
+View HTML report:
 
 ```bash
 npx monocart show-report coverage/index.html
@@ -83,51 +95,74 @@ npx monocart show-report coverage/index.html
 
 ## Changing the Wire Format
 
-If you change `EncryptedMessage` or the protocol in a way that breaks compatibility with existing sessions:
+If you change `EncryptedMessage` or the protocol in a breaking way:
 
-1. Bump the version string in all HKDF `info` labels:
-   - `"TrustGram_X3DH_v1"` → `"TrustGram_X3DH_v2"`
-   - `"TrustGram_Ratchet_v1"` → `"TrustGram_Ratchet_v2"`
-   - `"TrustGram_MessageKey_v1"` → `"TrustGram_MessageKey_v2"`
-   - `"TrustGram_ChainKey_v1"` → `"TrustGram_ChainKey_v2"`
+```
+  current:  "TrustGram_X3DH_v1"
+            "TrustGram_Ratchet_v1"
+            "TrustGram_MessageKey_v1"
+            "TrustGram_ChainKey_v1"
 
-2. Old and new clients will be cryptographically incompatible — sessions fail explicitly rather than silently producing wrong output.
+  bump to:  "TrustGram_X3DH_v2"
+            "TrustGram_Ratchet_v2"
+            ...
+
+  Result:
+  old client ──▶ produces v1 keys
+  new client ──▶ produces v2 keys
+  v1 session ≠ v2 session  →  explicit failure, not silent corruption
+```
 
 ---
 
 ## Build Pipeline
 
 ```
-src/*.ts  ──esbuild──▶  dist/crypto.js  (ESM, bundled, sourcemapped)
+  src/*.ts
+     │
+     │  esbuild
+     │  --bundle
+     │  --format=esm
+     │  --sourcemap
+     ▼
+  dist/crypto.js       ← single file, ~11kb
+  dist/crypto.js.map   ← source map for coverage + debugging
 ```
 
-Single-file output is required because:
+Single-file output is required:
 - Chromium blocks ES module `import` over `file://` protocol
-- Playwright tests use an HTTP dev server (`npx serve`) — a single file is easier to serve and filter in coverage
+- Coverage `entryFilter` targets exactly one URL (`dist/crypto.js`)
+- Simpler to deploy and verify via SRI
 
 ---
 
 ## CI
 
-GitHub Actions runs on every push to `main` (`.github/workflows/test.yml`):
-
 ```
-1. actions/checkout
-2. actions/setup-node  (Node 24)
-3. npm install
-4. npm run build
-5. npx playwright install chromium --with-deps
-6. npx playwright test
-7. Upload coverage/ as artifact (always, even on failure)
-```
+  .github/workflows/test.yml
 
-Coverage report is available as a downloadable artifact in the Actions run.
+  trigger: push or PR to main
+       │
+       ▼
+  ubuntu-latest
+  ├── actions/checkout
+  ├── actions/setup-node  (Node 24)
+  ├── npm install
+  ├── npm run build  ────────────────────▶ dist/crypto.js
+  ├── npx playwright install chromium
+  ├── npx playwright test  ──────────────▶ 18 tests, coverage report
+  └── upload-artifact
+          path: coverage/
+          if:   always  (even on test failure)
+```
 
 ---
 
 ## Planned Features
 
-- **IndexedDB persistence** — store `IdentityKeyBundle` across sessions
-- **OPK replenishment** — detect low OPK count and upload new ones
-- **SPK rotation** — rotate signed pre-key periodically, sign with IK
-- **Group messaging** — Sender Keys protocol for group chats
+| Feature | Description |
+|---|---|
+| IndexedDB persistence | Store `IdentityKeyBundle` across page reloads |
+| OPK replenishment | Detect low OPK count, upload fresh batch to server |
+| SPK rotation | Rotate signed pre-key periodically, sign with IK |
+| Group messaging | Sender Keys protocol for multi-party chats |

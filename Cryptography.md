@@ -30,144 +30,210 @@ Each user holds four types of keys:
 | OPK | One-Time Pre-Key | Consumed once | Per-session forward secrecy |
 | EK | Ephemeral Key | Per session (Alice only) | Fresh entropy per session |
 
+```
+Bob's key bundle (published to server):
+
+  IK_B  ──────────────────────────────  permanent
+  SPK_B ──────────────────────────────  rotated periodically
+  OPK_B[0]  ──┐
+  OPK_B[1]    ├── consumed one per session, server removes after delivery
+  OPK_B[2]    │
+  ...      ───┘  (10 keys pre-generated)
+```
+
 ---
 
 ## X3DH — Session Establishment
 
 X3DH allows Alice to start an encrypted session with Bob **without Bob being online**.
 
-### Bob publishes in advance
+### Full protocol flow
 
 ```
-IK_B.pub   — permanent identity
-SPK_B.pub  — medium-term signed pre-key
-OPK_B.pub  — 10 one-time pre-keys (server removes after delivery)
-```
-
-### Alice initiates (4 ECDH operations)
-
-```
-DH1 = ECDH(IK_A.priv,  SPK_B.pub)   — authenticates Alice to Bob
-DH2 = ECDH(EK_A.priv,  IK_B.pub)    — authenticates Bob to Alice
-DH3 = ECDH(EK_A.priv,  SPK_B.pub)   — binds ephemeral key to Bob
-DH4 = ECDH(EK_A.priv,  OPK_B.pub)   — one-time forward secrecy
-
-masterSecret = HKDF(DH1 || DH2 || DH3 || DH4)
-```
-
-Alice sends Bob: `{ IK_A.pub, EK_A.pub, OPK_B.pub }`
-
-### Bob reproduces the same secret (mirror operations)
-
-```
-DH1 = ECDH(SPK_B.priv, IK_A.pub)
-DH2 = ECDH(IK_B.priv,  EK_A.pub)
-DH3 = ECDH(SPK_B.priv, EK_A.pub)
-DH4 = ECDH(OPK_B.priv, EK_A.pub)
-
-masterSecret = HKDF(DH1 || DH2 || DH3 || DH4)   — identical result
+  BOB (offline)                SERVER               ALICE (online)
+      │                           │                      │
+      │── publish keys ──────────▶│                      │
+      │   IK_B.pub                │                      │
+      │   SPK_B.pub               │                      │
+      │   OPK_B[0..9].pub         │                      │
+      │                           │                      │
+      │                           │◀─ fetch Bob's keys ──│
+      │                           │                      │ generate EK_A
+      │                           │── return bundle ────▶│
+      │                           │   IK_B, SPK_B,       │ DH1 = ECDH(IK_A,  SPK_B)
+      │                           │   OPK_B[0]           │ DH2 = ECDH(EK_A,  IK_B)
+      │                           │   (server removes     │ DH3 = ECDH(EK_A,  SPK_B)
+      │                           │    OPK_B[0])         │ DH4 = ECDH(EK_A,  OPK_B)
+      │                           │                      │
+      │                           │                      │ masterSecret = HKDF(DH1||DH2||DH3||DH4)
+      │                           │                      │
+      │◀─ receive senderInfo ─────────────────────────────│
+      │   IK_A.pub                                        │
+      │   EK_A.pub                                        │
+      │   OPK_B[0].pub  (which OPK was used)              │
+      │                                                   │
+      │ DH1 = ECDH(SPK_B,  IK_A)                         │
+      │ DH2 = ECDH(IK_B,   EK_A)                         │
+      │ DH3 = ECDH(SPK_B,  EK_A)                         │
+      │ DH4 = ECDH(OPK_B,  EK_A)                         │
+      │                                                   │
+      │ masterSecret = HKDF(DH1||DH2||DH3||DH4) ◀── same result
 ```
 
 ECDH is commutative: `ECDH(a, B) = ECDH(b, A)` — both sides arrive at the same bytes without transmitting private keys.
 
-### What each operation protects
+### What each ECDH operation protects
 
-| Operation | Protection |
-|---|---|
-| DH1: `IK_A + SPK_B` | Bob verifies Alice's long-term identity |
-| DH2: `EK_A + IK_B` | Alice verifies Bob's long-term identity |
-| DH3: `EK_A + SPK_B` | Binds the session to Bob's current SPK |
-| DH4: `EK_A + OPK_B` | Forward secrecy — even if IK and SPK leak, this session is safe because OPK is destroyed |
+```
+  DH1 = ECDH(IK_A, SPK_B)  ──── Bob verifies Alice's long-term identity
+  DH2 = ECDH(EK_A, IK_B)   ──── Alice verifies Bob's long-term identity
+  DH3 = ECDH(EK_A, SPK_B)  ──── binds session to Bob's current SPK
+  DH4 = ECDH(EK_A, OPK_B)  ──── forward secrecy (OPK destroyed after use)
+                                  even if IK+SPK leak → this session is safe
+```
 
 ---
 
 ## Double Ratchet — Per-Message Encryption
 
-After X3DH both sides have a `masterSecret`. The Double Ratchet uses it to derive a unique key for every single message.
+After X3DH both sides have a `masterSecret`. The Double Ratchet derives a unique key for **every single message**.
 
-### Why "Double"
-
-Two ratchets run simultaneously:
-
-**Symmetric ratchet** — advances on every message, provides forward secrecy:
+### Two ratchets running simultaneously
 
 ```
-chainKey₀ → messageKey₀  (used to encrypt, then deleted)
-          → chainKey₁ → messageKey₁  (deleted)
-                      → chainKey₂ → ...
+  SYMMETRIC RATCHET (every message)        DH RATCHET (every reply)
+  ─────────────────────────────────        ────────────────────────
+  chainKey₀                                rootKey
+      │                                        │
+      ├──HKDF──▶ messageKey₀ (encrypt, delete) │
+      │                                     ECDH(new DH pair)
+      └──HKDF──▶ chainKey₁                      │
+                    │                       new rootKey
+                    ├──▶ messageKey₁             │
+                    └──▶ chainKey₂          new chainKey
+                            │
+                           ...
+
+  Forward secrecy:                         Break-in recovery:
+  can't go backwards                       fresh entropy per reply
 ```
 
-Knowing `chainKey₂` you cannot recover `chainKey₁` — the function is one-way.
-
-**DH ratchet** — advances on every reply, provides break-in recovery:
+### Conversation flow
 
 ```
-Alice → Bob: messages 1,2,3  (same DH key, symmetric ratchet only)
-Bob → Alice: message 4       (new DH key → DH ratchet step, fresh chain key)
-Alice → Bob: message 5       (new DH key → DH ratchet step again)
-```
+  Alice                                    Bob
+    │                                        │
+    │──── msg1 (DH_A, n=0) ────────────────▶│  Bob: DH ratchet step
+    │──── msg2 (DH_A, n=1) ────────────────▶│  Bob: symmetric chain
+    │──── msg3 (DH_A, n=2) ────────────────▶│  Bob: symmetric chain
+    │                                        │
+    │◀─── msg4 (DH_B, n=0) ─────────────────│  Alice: DH ratchet step
+    │                                        │
+    │──── msg5 (DH_C, n=0) ────────────────▶│  Bob: DH ratchet step
+    │                                        │
 
-On every reply, the sender includes a new DH public key in the message header. The receiver performs ECDH and injects fresh entropy into the chain — even if the current state was compromised, future messages are safe.
+  Each reply = new DH key pair = fresh chain keys injected
+```
 
 ### Initialization asymmetry
 
-| | Alice | Bob |
-|---|---|---|
-| `dhSendKey` | Fresh random key pair | His SPK |
-| `dhRecvKey` | Bob's SPK pub | null |
-| `sendChainKey` | Derived immediately | null (set on first decrypt) |
+```
+                Alice                           Bob
+  dhSendKey   fresh random key pair            his SPK
+  dhRecvKey   Bob's SPK.pub                   null
+  sendChain   derived immediately             null (set on first decrypt)
+  recvChain   null                            null
 
-Bob uses his SPK as the initial `dhSendKey` because Alice computed `ECDH(aliceDH, bobSPK)` — Bob must start with SPK for the first DH output to match.
+  Why Bob uses SPK:
+  Alice computed ECDH(aliceDH, bobSPK)
+  Bob must mirror: ECDH(bobSPK, aliceDH)
+  → Bob's initial dhSendKey must be SPK
+```
 
-### Message header
-
-Every encrypted message carries:
+### Message wire format
 
 ```
-dhPub      — sender's current DH public key
-n          — message index in current chain
-pn         — message count in previous chain
-iv         — AES-GCM nonce (96 bits, random)
-ciphertext — AES-256-GCM output including authentication tag
+  ┌─────────────────────────────────────────┐
+  │           EncryptedMessage              │
+  ├─────────────┬───────────────────────────┤
+  │ dhPub       │ sender's DH public key    │  ← base64, triggers DH ratchet on change
+  │ n           │ message index in chain    │  ← for out-of-order detection
+  │ pn          │ previous chain length     │  ← needed to skip keys on DH step
+  │ iv          │ AES-GCM nonce (96 bits)   │  ← random, unique per message
+  │ ciphertext  │ AES-256-GCM output        │  ← includes authentication tag
+  └─────────────┴───────────────────────────┘
 ```
 
 ### Out-of-order delivery
 
-When message `n=3` arrives before `n=1`:
+```
+  Sent order:    msg0  msg1  msg2  msg3
+  Arrived order: msg0  msg2  msg1  msg3
+                       ↑
+                       Bob receives msg2 first (n=2, expected n=1)
 
-1. Receiver derives and stores keys for `n=1` and `n=2` in `skippedKeys`
-2. Decrypts `n=3` normally
-3. When `n=1` and `n=2` arrive later — looks up pre-stored keys
+  1. skipMessageKeys: derive & store keys for n=0, n=1
+  2. decrypt msg2 normally
+  3. msg1 arrives later → look up stored key → decrypt
 
-Maximum 100 skipped keys stored. Exceeding this throws `"Too many skipped messages"` to prevent memory exhaustion.
+  skippedKeys = [{ dhKey, n: 1, messageKey }, ...]
+  MAX_SKIP = 100  (protection against DoS)
+```
 
 ---
 
 ## HKDF — Key Derivation
 
-HKDF (RFC 5869) derives cryptographically independent keys from a shared secret.
-
-The `info` parameter namespaces each derivation — same input with different `info` produces completely different output:
-
 ```
-HKDF(secret, salt, "TrustGram_X3DH_v1")        → master secret
-HKDF(secret, salt, "TrustGram_Ratchet_v1")      → root/chain keys
-HKDF(secret, salt, "TrustGram_MessageKey_v1")   → AES encryption key
-HKDF(secret, salt, "TrustGram_ChainKey_v1")     → next chain key
+  Input key material (ECDH output or chainKey)
+           │
+           ▼
+  ┌────────────────────┐
+  │   HKDF-SHA-256     │
+  │                    │
+  │  salt:  0x00...00  │  ← zeros (input is already high-entropy ECDH output)
+  │  info:  context    │  ← namespaces the output
+  └────────────────────┘
+           │
+           ▼
+  derived key bytes
+
+  Context labels used:
+  "TrustGram_X3DH_v1"        → master secret
+  "TrustGram_Ratchet_v1"     → root key + chain key (64 bytes, split in half)
+  "TrustGram_MessageKey_v1"  → AES encryption key
+  "TrustGram_ChainKey_v1"    → next chain key
 ```
 
-The `_v1` suffix enables future protocol versioning — changing to `_v2` makes old and new clients cryptographically incompatible, preventing silent interoperability failures.
+Same input + different `info` → **completely different output**. Knowing the message key tells you nothing about the chain key.
+
+The `_v1` suffix enables protocol versioning — bumping to `_v2` makes old and new clients cryptographically incompatible, preventing silent failures.
 
 ---
 
 ## Safety Numbers
 
-Both users compute:
-
 ```
-combined = sort_lexicographically(IK_A.pub, IK_B.pub)
-fingerprint = SHA-256(combined)
-display = hex grouped in 4-char blocks: "3a4f 1c2b 9e87 ..."
-```
+  Alice computes:                    Bob computes:
+  ───────────────                    ────────────
+  myArr   = IK_A.pub (65 bytes)      myArr   = IK_B.pub
+  theirArr = IK_B.pub                theirArr = IK_A.pub
 
-Lexicographic sort ensures both sides produce the same hash regardless of who computes first. Users compare `display` out-of-band (voice, in person) to detect MITM substitution of public keys.
+       lexicographic sort (same result regardless of who goes first)
+                        │
+                        ▼
+          combined = smaller_key || larger_key
+
+                        │
+                        ▼
+               SHA-256(combined)
+
+                        │
+                        ▼
+          "3a4f 1c2b 9e87 f301 ..."   ← both get identical display
+                        │
+                  compare out-of-band
+                  (voice call, in person)
+                        │
+              no match → MITM detected
+```

@@ -19,6 +19,16 @@ npm install
 npm run build
 ```
 
+### What the build does
+
+```
+  src/index.ts
+  src/x3dh.ts          esbuild          dist/crypto.js
+  src/ratchet.ts   ─────────────────▶   dist/crypto.js.map
+  src/primitives.ts    (bundle + ESM
+  src/types.ts          + sourcemap)
+```
+
 Outputs `dist/crypto.js` — a single bundled ESM file. Import it in trustgram-ui:
 
 ```html
@@ -44,48 +54,70 @@ npx playwright install chromium --with-deps
 npx playwright test
 ```
 
-Tests run in a real Chromium browser to ensure Web Crypto API compatibility.
+### Test architecture
+
+```
+  Node.js (Playwright)
+  ┌────────────────────────────────────────┐
+  │  crypto.test.ts                        │
+  │                                        │
+  │  page.evaluate(async () => {           │
+  │    // runs here ─────────────────────┐ │
+  │  })                                  │ │
+  └──────────────────────────────────────┼─┘
+                                         │
+                              ┌──────────▼──────────┐
+                              │  Chromium browser   │
+                              │                     │
+                              │  test.html          │
+                              │  └─ dist/crypto.js  │
+                              │     (Web Crypto API)│
+                              └─────────────────────┘
+
+  Why real browser: Web Crypto API is not available in Node.js
+```
 
 Expected output:
 
 ```
 18 passed
 
-Statements   100.00%
-Branches     100.00%
-Functions    100.00%
-Lines        100.00%
+┌────────────┬────────────┬─────────┬───────────┬────────┐
+│ Name       │ Coverage % │ Covered │ Uncovered │  Total │
+├────────────┼────────────┼─────────┼───────────┼────────┤
+│ Statements │   100.00 % │     163 │         0 │    163 │
+│ Branches   │   100.00 % │      19 │         0 │     19 │
+│ Functions  │   100.00 % │      36 │         0 │     36 │
+│ Lines      │   100.00 % │     423 │         0 │    423 │
+└────────────┴────────────┴─────────┴───────────┴────────┘
 ```
 
 ## Quick Usage Example
 
 ```typescript
 import {
-    createIdentity,
-    getPublicBundle,
-    initiateSession,
-    acceptSession,
-    encryptMessage,
-    decryptMessage
+    createIdentity, getPublicBundle,
+    initiateSession, acceptSession,
+    encryptMessage, decryptMessage,
+    computeFingerprint
 } from "./dist/crypto.js"
 
-// Both users generate identity on first launch, store in IndexedDB
+// 1. First launch — generate and store identity
 const aliceIdentity = await createIdentity()
 const bobIdentity   = await createIdentity()
 
-// Bob publishes public keys to server
+// 2. Bob publishes public keys to server
 const bobPublic = await getPublicBundle(bobIdentity)
 
-// Alice fetches Bob's bundle from server and initiates session
-const recipientBundle = {
+// 3. Alice fetches Bob's bundle and initiates session
+const { state: aliceState, senderInfo } = await initiateSession(aliceIdentity, {
     identityKey:   bobPublic.identityKey,
     signedPreKey:  bobPublic.signedPreKey,
     oneTimePreKey: bobPublic.oneTimePreKeys[0]
-}
-const { state: aliceState, senderInfo } = await initiateSession(aliceIdentity, recipientBundle)
+})
 
-// Alice sends senderInfo to Bob via Telegram
-// Bob accepts the session
+// 4. Alice sends senderInfo to Bob via Telegram
+// 5. Bob accepts the session
 const bobState = await acceptSession(
     bobIdentity,
     senderInfo.oneTimePreKeyId,
@@ -93,22 +125,33 @@ const bobState = await acceptSession(
     senderInfo.ephemeralKey
 )
 
-// Alice encrypts
+// 6. Messaging
 const { message, state: aliceState2 } = await encryptMessage(aliceState, "hello bob")
-
-// Bob decrypts
-const { plaintext } = await decryptMessage(bobState, message)
+const { plaintext }                    = await decryptMessage(bobState, message)
 console.log(plaintext) // "hello bob"
+
+// 7. Safety numbers — compare out-of-band to detect MITM
+const fp = await computeFingerprint(aliceIdentity, bobPublic.identityKey)
+console.log(fp.display) // "3a4f 1c2b 9e87 ..."
 ```
 
 > **Important:** `RatchetState` is immutable. Always use the `state` returned from each call — never reuse an old state.
 
-## CI
+## CI Pipeline
 
-GitHub Actions runs on every push to `main`:
-
-1. Install Node.js 24
-2. `npm install` + `npm run build`
-3. Install Playwright Chromium
-4. Run tests
-5. Upload coverage report as artifact
+```
+  push to main
+       │
+       ▼
+  ┌─────────────────────────────────────────┐
+  │           GitHub Actions                │
+  │                                         │
+  │  1. checkout                            │
+  │  2. setup Node.js 24                    │
+  │  3. npm install                         │
+  │  4. npm run build  ──▶ dist/crypto.js   │
+  │  5. playwright install chromium         │
+  │  6. playwright test  ──▶ 18 tests       │
+  │  7. upload coverage/ artifact           │
+  └─────────────────────────────────────────┘
+```
