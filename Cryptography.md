@@ -159,16 +159,18 @@ sequenceDiagram
 ```mermaid
 graph LR
     subgraph MSG["EncryptedMessage"]
-        DHPUB["dhPub\nsender DH public key"]
-        N["n\nmessage index in chain"]
-        PN["pn\nprevious chain length"]
-        IV["iv\nAES-GCM nonce 96-bit"]
-        CT["ciphertext\nAES-256-GCM + auth tag"]
+        DHPUB["dhPub"]
+        N["n"]
+        PN["pn"]
+        IV["iv"]
+        CT["ciphertext"]
     end
 
-    DHPUB -->|"changed? → DH ratchet step"| NOTE1[" "]
-    N -->|"gap? → store skipped keys"| NOTE2[" "]
-    PN -->|"needed on DH step to skip keys"| NOTE3[" "]
+    DHPUB --> DH_NOTE["sender DH public key\nchanged? → DH ratchet step"]
+    N --> N_NOTE["message index in chain\ngap? → store skipped keys"]
+    PN --> PN_NOTE["previous chain length\nneeded on DH step to skip old keys"]
+    IV --> IV_NOTE["AES-GCM nonce 96-bit\nrandom, unique per message"]
+    CT --> CT_NOTE["AES-256-GCM ciphertext\nincludes auth tag"]
 ```
 
 ### Out-of-order delivery
