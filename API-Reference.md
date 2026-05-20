@@ -76,7 +76,9 @@ const bobState = await acceptSession(
 )
 ```
 
-**Throws** `"One-time pre-key not found"` if `usedOneTimePreKey` doesn't match any stored OPK.
+If `usedOneTimePreKey` is `null`, the session is established with 3 DH operations (DH1–DH3, no DH4). This is the **no-OTK fallback** used when the server has no OTKs left in Bob's pool. Security is slightly weaker than the full 4-DH session, but messaging continues uninterrupted.
+
+**Throws** `"One-time pre-key not found"` if `usedOneTimePreKey` is a non-null key ID that doesn't match any stored OPK.
 
 ---
 

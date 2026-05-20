@@ -72,8 +72,8 @@ graph TD
         T1["Passive server compromise\nDB dump → only ciphertext"]
         T2["Active server compromise\ncan delay/drop, cannot decrypt"]
         T3["Network interception\nHTTPS + E2E payload"]
-        T4["Past message exposure\nforward secrecy via symmetric ratchet"]
-        T5["Future message exposure\nbreak-in recovery via DH ratchet"]
+        T4["Past message exposure\nper-message X3DH + OTK consumed per message"]
+        T5["OPK exhaustion\n3-DH fallback — messaging continues"]
         T6["Tampered ciphertext\nAES-GCM auth tag detects any change"]
         T7["Private key exfiltration\nextractable: false blocks JS access"]
     end
@@ -85,8 +85,7 @@ graph TD
     subgraph OutOfScope["❌ Out of scope"]
         T9["Compromised device\nphysical access = game over\nfor any E2E system"]
         T10["Metadata\nserver knows who talks to whom"]
-        T11["OPK exhaustion\nfallback not yet implemented"]
-        T12["SPK rotation\nnot yet implemented"]
+        T11["SPK rotation\nnot yet implemented"]
     end
 
     style Protected fill:#1a3a1a,color:#fff
