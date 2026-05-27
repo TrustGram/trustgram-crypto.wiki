@@ -133,7 +133,7 @@ graph LR
 graph LR
     SRC["src/*.ts"]
     ESBUILD["esbuild\n--bundle --format=esm\n--sourcemap"]
-    DIST["dist/crypto.js\n~11kb single file"]
+    DIST["dist/crypto.js\n~17kb single file"]
     MAP["dist/crypto.js.map"]
 
     SRC --> ESBUILD --> DIST

@@ -72,20 +72,21 @@ graph TD
         T1["Passive server compromise\nDB dump → only ciphertext"]
         T2["Active server compromise\ncan delay/drop, cannot decrypt"]
         T3["Network interception\nHTTPS + E2E payload"]
-        T4["Past message exposure\nper-message X3DH + OTK consumed per message"]
+        T4["Past message exposure\nDouble Ratchet forward secrecy — old keys deleted"]
         T5["OPK exhaustion\n3-DH fallback — messaging continues"]
         T6["Tampered ciphertext\nAES-GCM auth tag detects any change"]
         T7["Private key exfiltration\nextractable: false blocks JS access"]
+        T12["Message-size leak\nbucket padding hides exact length"]
+        T13["SPK rotation gaps\nretired SPKs retained for in-flight messages"]
     end
 
     subgraph UserAction["⚠️ Requires user action"]
-        T8["MITM key substitution\nserver replaces Bob's public keys\n→ mitigated by Safety Numbers"]
+        T8["MITM key substitution\nserver replaces Bob's public keys\n→ TOFU pinning alerts + Safety Numbers"]
     end
 
     subgraph OutOfScope["❌ Out of scope"]
         T9["Compromised device\nphysical access = game over\nfor any E2E system"]
-        T10["Metadata\nserver knows who talks to whom"]
-        T11["SPK rotation\nnot yet implemented"]
+        T10["Metadata\nserver DB knows who talks to whom\n(logging is metadata-minimal)"]
     end
 
     style Protected fill:#1a3a1a,color:#fff
@@ -124,6 +125,17 @@ graph LR
 
 ---
 
+## MITM Key Substitution — Defence in Depth
+
+A malicious server could try to hand Alice its own public keys instead of Bob's. Two independent mechanisms catch this:
+
+1. **TOFU pinning** — the UI pins a contact's fingerprint the first time it's seen. If a later bundle fetch yields a different fingerprint, the client raises a key-change alert and won't continue until the user explicitly trusts the new key (which also resets the ratchet). No user action is needed for the common case where keys never change.
+2. **Safety Numbers** — users can compare the fingerprint out-of-band (voice, in person) for explicit verification.
+
+The fingerprint binds both the ECDH identity key and the ECDSA signing key, so swapping either half is detected.
+
+---
+
 ## Key Non-Extractability
 
 ```mermaid
@@ -155,7 +167,7 @@ flowchart LR
 graph LR
     SRC["src/*.ts\nopen source\nGitHub"]
     BUILD["esbuild\nbundle"]
-    DIST["dist/crypto.js\nsingle file\n~11kb"]
+    DIST["dist/crypto.js\nsingle file\n~17kb"]
     CF["Cloudflare Pages\nCDN"]
     HASH["SHA-384 hash\ncomputed from file"]
     UI["trustgram-ui\nindex.html"]

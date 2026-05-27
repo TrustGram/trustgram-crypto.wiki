@@ -25,7 +25,7 @@ npm run build
 graph LR
     TS["src/index.ts\nsrc/x3dh.ts\nsrc/ratchet.ts\nsrc/primitives.ts\nsrc/types.ts"]
     ESBUILD["esbuild\n--bundle\n--format=esm\n--sourcemap"]
-    DIST["dist/crypto.js\n~11kb"]
+    DIST["dist/crypto.js\n~17kb"]
     MAP["dist/crypto.js.map\nsource map"]
 
     TS --> ESBUILD
@@ -108,7 +108,7 @@ graph TB
 ```typescript
 import {
     createIdentity, getPublicBundle,
-    initiateSession, acceptSession,
+    initiateSession, acceptSessionAndDecryptFirstMessage,
     encryptMessage, decryptMessage,
     computeFingerprint
 } from "./dist/crypto.js"
@@ -117,33 +117,43 @@ import {
 const aliceIdentity = await createIdentity()
 const bobIdentity   = await createIdentity()
 
-// 2. Bob publishes public keys to server
+// 2. Bob publishes public keys to the server
 const bobPublic = await getPublicBundle(bobIdentity)
 
-// 3. Alice initiates session
-const { state: aliceState, senderInfo } = await initiateSession(aliceIdentity, {
-    identityKey:   bobPublic.identityKey,
-    signedPreKey:  bobPublic.signedPreKey,
-    oneTimePreKey: bobPublic.oneTimePreKeys[0]
-})
+// 3. Alice fetches Bob's bundle (server consumes one OPK) and initiates.
+//    A RecipientKeyBundle carries the signing key + signature so Alice can
+//    verify the signed pre-key before using it.
+const bobRecipientBundle = {
+    identityKey:           bobPublic.identityKey,
+    signingKey:            bobPublic.signingKey,
+    signedPreKey:          bobPublic.signedPreKey,
+    signedPreKeySignature: bobPublic.signedPreKeySignature,
+    oneTimePreKey:         bobPublic.oneTimePreKeys[0] ?? null,
+}
+const { state: aliceState, senderInfo } = await initiateSession(aliceIdentity, bobRecipientBundle)
 
-// 4. Bob accepts (after receiving senderInfo via Telegram)
-const bobState = await acceptSession(
+// 4. Alice encrypts the first message
+const { message } = await encryptMessage(aliceState, "hello bob")
+
+// 5. Bob accepts the session AND decrypts the first message in one call
+//    (transparently retries through retired SPKs after a rotation)
+const { state: bobState, plaintext } = await acceptSessionAndDecryptFirstMessage(
     bobIdentity,
-    senderInfo.oneTimePreKeyId,
-    senderInfo.identityKey,
-    senderInfo.ephemeralKey
+    senderInfo,   // { identityKey, ephemeralKey, oneTimePreKeyId }
+    message
 )
-
-// 5. Messaging
-const { message, state: aliceState2 } = await encryptMessage(aliceState, "hello bob")
-const { plaintext }                    = await decryptMessage(bobState, message)
 // plaintext === "hello bob"
 
-// 6. Safety numbers — compare out-of-band to detect MITM
-const fp = await computeFingerprint(aliceIdentity, bobPublic.identityKey)
+// 6. Subsequent messages use encrypt/decrypt directly
+const { message: m2, state: aliceState2 } = await encryptMessage(aliceState, "second message")
+const { plaintext: p2 }                   = await decryptMessage(bobState, m2)
+
+// 7. Safety numbers — compare out-of-band to detect MITM (binds both long-term keys)
+const fp = await computeFingerprint(aliceIdentity, bobPublic.identityKey, bobPublic.signingKey)
 // fp.display === "3a4f 1c2b 9e87 ..."
 ```
+
+> `acceptSession(...)` (lower-level, without the first-message decrypt) is still exported if you need to bootstrap state separately.
 
 > **Important:** `RatchetState` is immutable. Always use the `state` returned from each call.
 

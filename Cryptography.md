@@ -11,21 +11,26 @@ All cryptographic operations happen exclusively in the user's browser via the We
 | Purpose | Algorithm | Standard |
 |---|---|---|
 | Key exchange | ECDH P-256 | NIST SP 800-56A |
+| Pre-key signing | ECDSA P-256 (separate signing key) | NIST FIPS 186 |
 | Session setup | X3DH | Signal Protocol |
 | Key derivation | HKDF-SHA-256 | RFC 5869 |
 | Symmetric encryption | AES-256-GCM | NIST FIPS 197 |
 | Per-message keys | Double Ratchet | Signal Protocol |
-| Safety numbers | SHA-256 | FIPS 180-4 |
+| Traffic-analysis defence | Bucket padding (`TGP1` frame) | — |
+| Safety numbers | SHA-256 over (IK ‖ signingKey) | FIPS 180-4 |
 
 ---
 
 ## Key Types
 
+Bob's identity has **two** distinct long-term keys: an ECDH identity key (key agreement) and an ECDSA signing key (signatures). The signing key — not the identity key — signs the signed pre-key.
+
 ```mermaid
 graph LR
     subgraph Bob_Keys["Bob's Key Bundle"]
-        IK["Identity Key (IK)\nPermanent\nlong-term identity"]
-        SPK["Signed Pre-Key (SPK)\nRotated periodically\nmedium-term"]
+        IK["Identity Key (IK)\nECDH P-256\nlong-term key agreement"]
+        SGN["Signing Key\nECDSA P-256\nlong-term trust anchor"]
+        SPK["Signed Pre-Key (SPK)\nECDH P-256\nrotated ~weekly"]
         OPK["One-Time Pre-Keys (OPK)\n10 keys pre-generated\nconsumed once per session"]
     end
 
@@ -33,8 +38,9 @@ graph LR
         EK["Ephemeral Key (EK)\nFresh per session\nAlice only"]
     end
 
-    IK -->|"signs (proves ownership)"| SPK
+    SGN -->|"signs (proves ownership)"| SPK
     style IK fill:#1a3a5c,color:#fff
+    style SGN fill:#1a3a5c,color:#fff
     style EK fill:#2d4a2d,color:#fff
     style OPK fill:#4a2d1a,color:#fff
 ```
@@ -196,6 +202,33 @@ flowchart TD
     SKIP_N --> DECRYPT
 ```
 
+**Bounded skip storage (DoS protection).** A single decrypt may skip at most `MAX_SKIP = 100` message keys; a larger gap throws `"Too many skipped messages"`. The persisted `skippedKeys` array is additionally trimmed to the most recent `MAX_TOTAL_SKIPPED = 500` entries, so a malicious peer can't force unbounded memory growth by sending a stream of high-`n` messages.
+
+---
+
+## Bucket Padding — Traffic-Analysis Defence
+
+AES-GCM ciphertext is exactly as long as its plaintext, so without padding the server could distinguish a "yes" from a long paragraph by size alone. Before encryption the plaintext is wrapped in a self-describing frame and zero-padded up to the next size bucket.
+
+```text
+bytes 0..3   : magic "TGP1"
+bytes 4..7   : big-endian uint32 plaintext length
+bytes 8..N   : UTF-8 plaintext
+bytes N..end : zero fill to the next bucket
+```
+
+Buckets: `256, 512, 1024, … 1 MiB` (powers of two); anything larger rounds up to the next power of two. The magic + length live **inside** the AES-GCM tag boundary, so an attacker cannot rewrite the length without the tag failing.
+
+On decrypt, the padding is stripped. If the magic prefix is absent — a message from a pre-padding sender — the buffer is returned unchanged, preserving wire compatibility. (This is why the relay caps `encrypted_payload` at 2 MiB rather than 1 MiB.)
+
+---
+
+## Signed Pre-Key Rotation & In-Flight Recovery
+
+Bob rotates his signed pre-key roughly weekly (`PUT /keys/spk`, signed by his long-term signing key). But Alice may have fetched and cached Bob's bundle *before* the rotation, so a message already in flight is bound to Bob's **old** SPK.
+
+To avoid losing such messages, Bob keeps recently retired SPK key pairs in `oldSignedPreKeys` (capped and pruned by the storage layer). On an incoming initial message, `acceptSessionAndDecryptFirstMessage` tries the current SPK first, then each retired SPK, until the AES-GCM tag verifies — there's no way to know which SPK was used except by attempting decryption. The retry is fully internal to the crypto module.
+
 ---
 
 ## HKDF — Key Derivation
@@ -224,16 +257,18 @@ Same input + different `info` → **completely different, independent output**. 
 
 ## Safety Numbers
 
+Each party's half is `identityKey ‖ signingKey` — binding **both** long-term keys, so an attacker can't swap one half undetected.
+
 ```mermaid
 flowchart TD
     subgraph Alice
-        A_MY["IK_A.pub (65 bytes)"]
-        A_THEIR["IK_B.pub (65 bytes)"]
+        A_MY["(IK_A ‖ signKey_A)"]
+        A_THEIR["(IK_B ‖ signKey_B)"]
     end
 
     subgraph Bob
-        B_MY["IK_B.pub (65 bytes)"]
-        B_THEIR["IK_A.pub (65 bytes)"]
+        B_MY["(IK_B ‖ signKey_B)"]
+        B_THEIR["(IK_A ‖ signKey_A)"]
     end
 
     SORT["lexicographic sort\n(same result for both parties)"]
@@ -258,3 +293,7 @@ flowchart TD
     style OK fill:#2d4a2d,color:#fff
     style FAIL fill:#4a2d1a,color:#fff
 ```
+
+### TOFU Pinning
+
+Manual comparison is optional; the UI also pins each contact's fingerprint on **first use** (TOFU). If a later bundle fetch yields a different fingerprint, the client raises a key-change alert and refuses to continue silently until the user explicitly trusts the new key. This catches a server swapping keys mid-conversation even for users who never compare safety numbers out-of-band. See [Security Model](Security-Model).
